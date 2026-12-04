@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -966,12 +967,9 @@ Future<Process> startWithNullStdin({
   required String workingDirectory,
 }) {
   if (Platform.isWindows) {
-    final command = [executable, ...arguments]
-        .map((arg) => '"${arg.replaceAll('"', r'\"')}"')
-        .join(' ');
-    return Process.start(
-      'cmd',
-      ['/c', '$command < NUL'],
+    return _startWindowsWithNullStdin(
+      executable: executable,
+      arguments: arguments,
       workingDirectory: workingDirectory,
     );
   }
@@ -986,4 +984,46 @@ Future<Process> startWithNullStdin({
     ],
     workingDirectory: workingDirectory,
   );
+}
+
+/// Runs the helper from a `.cmd` file so `< NUL` is parsed by cmd.
+///
+/// A pre-quoted command string passed to [Process.start] is escaped again for
+/// the C runtime (`\"path\"`). cmd does not treat that as a quote, so the
+/// helper never starts. Quoting lives in the file instead.
+Future<Process> _startWindowsWithNullStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) async {
+  final script = File(
+    p.join(
+      Directory.systemTemp.path,
+      'ripple-null-stdin-$pid-${DateTime.now().microsecondsSinceEpoch}.cmd',
+    ),
+  );
+  final command = [executable, ...arguments]
+      .map((arg) => '"${arg.replaceAll('"', '""')}"')
+      .join(' ');
+  script.writeAsStringSync('@$command < NUL\r\n');
+  try {
+    final process = await Process.start(
+      'cmd.exe',
+      ['/d', '/s', '/c', script.path],
+      workingDirectory: workingDirectory,
+    );
+    unawaited(
+      process.exitCode.whenComplete(() {
+        if (script.existsSync()) {
+          script.deleteSync();
+        }
+      }),
+    );
+    return process;
+  } catch (_) {
+    if (script.existsSync()) {
+      script.deleteSync();
+    }
+    rethrow;
+  }
 }
