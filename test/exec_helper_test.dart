@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -624,6 +626,18 @@ void main() {
       'helpers',
       'probe.dart',
     );
+    final stdinEofHelper = p.join(
+      Directory.current.path,
+      'test',
+      'helpers',
+      'stdin_eof_children.dart',
+    );
+    final terminalStdinHelper = p.join(
+      Directory.current.path,
+      'test',
+      'helpers',
+      'terminal_stdin_forward.dart',
+    );
 
     List<String> probe(List<String> args) => [
           Platform.resolvedExecutable,
@@ -688,6 +702,80 @@ void main() {
 
       expect(result.exitCode, 7);
     });
+
+    test(
+      'second sequential child exits when stdin is the null device',
+      () async {
+        // macOS Dart 3.14 can drop a later child's exit after stdin is read
+        // to EOF. The lost exit shows up when that child listens to stdin and
+        // runs its own subprocess. The helper's stdin is already /dev/null
+        // (NUL on Windows).
+        final process = await startWithNullStdin(
+          executable: Platform.resolvedExecutable,
+          arguments: [stdinEofHelper],
+          workingDirectory: Directory.current.path,
+        );
+        addTearDown(() {
+          process.kill();
+        });
+
+        final stdoutText = utf8.decodeStream(process.stdout);
+        final stderrText = utf8.decodeStream(process.stderr);
+        final exitCode = await process.exitCode.timeout(
+          const Duration(seconds: 20),
+        );
+
+        expect(exitCode, 0, reason: await stderrText);
+        expect(await stdoutText, 'first 0\nsecond 0\n');
+      },
+    );
+
+    test(
+      'forwards terminal stdin to the child',
+      () async {
+        final temp =
+            Directory.systemTemp.createTempSync('ripple_terminal_stdin_');
+        addTearDown(() {
+          if (temp.existsSync()) {
+            temp.deleteSync(recursive: true);
+          }
+        });
+        final captured = File(p.join(temp.path, 'line.txt'));
+        final process = await startWithTerminalStdin(
+          executable: Platform.resolvedExecutable,
+          arguments: [terminalStdinHelper, captured.path],
+          workingDirectory: Directory.current.path,
+        );
+        addTearDown(() {
+          process.kill();
+        });
+
+        final stdoutText = utf8.decodeStream(process.stdout);
+        final stderrText = utf8.decodeStream(process.stderr);
+        // Closing stdin now makes script drop the line and the child reads
+        // EOF. Leave the pipe open until the grandchild records the line.
+        process.stdin.writeln('from-stdin');
+        await process.stdin.flush();
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (!captured.existsSync() && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await process.stdin.close();
+        final exitCode = await process.exitCode.timeout(
+          const Duration(seconds: 20),
+        );
+
+        expect(
+          exitCode,
+          0,
+          reason: '${await stderrText}\n${await stdoutText}',
+        );
+        expect(captured.readAsStringSync(), 'got:from-stdin');
+      },
+      skip: Platform.isWindows
+          ? 'script(1) allocates the terminal on macOS and Linux'
+          : false,
+    );
   });
 
   group('resolveConcurrency', () {
@@ -920,4 +1008,102 @@ void main() {
       expect(started, ['a']);
     });
   });
+}
+
+/// Starts [executable] with stdin attached to the null device.
+///
+/// POSIX uses `/dev/null`. Windows uses `NUL`. The child must see that device
+/// as its own stdin, which a pipe closed after [Process.start] is not.
+Future<Process> startWithNullStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) {
+  if (Platform.isWindows) {
+    return _startWindowsWithNullStdin(
+      executable: executable,
+      arguments: arguments,
+      workingDirectory: workingDirectory,
+    );
+  }
+  return Process.start(
+    '/bin/sh',
+    [
+      '-c',
+      'exec "\$@" < /dev/null',
+      'sh',
+      executable,
+      ...arguments,
+    ],
+    workingDirectory: workingDirectory,
+  );
+}
+
+/// Starts [executable] with stdin attached to a pseudo-terminal.
+///
+/// `script` copies its own stdin onto that terminal. macOS takes the command
+/// as trailing arguments. Linux `script -c` takes one shell command.
+Future<Process> startWithTerminalStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) {
+  final command = [executable, ...arguments];
+  if (Platform.isMacOS) {
+    return Process.start(
+      'script',
+      ['-q', '-F', '/dev/null', ...command],
+      workingDirectory: workingDirectory,
+    );
+  }
+  final shellCommand = command.map(_posixShellQuote).join(' ');
+  return Process.start(
+    'script',
+    ['-q', '-e', '-f', '-c', shellCommand, '/dev/null'],
+    workingDirectory: workingDirectory,
+  );
+}
+
+String _posixShellQuote(String arg) => "'${arg.replaceAll("'", r"'\''")}'";
+
+/// Runs the helper from a `.cmd` file so `< NUL` is parsed by cmd.
+///
+/// A pre-quoted command string passed to [Process.start] is escaped again for
+/// the C runtime (`\"path\"`). cmd does not treat that as a quote, so the
+/// helper never starts. Quoting lives in the file instead.
+Future<Process> _startWindowsWithNullStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) async {
+  final script = File(
+    p.join(
+      Directory.systemTemp.path,
+      'ripple-null-stdin-$pid-${DateTime.now().microsecondsSinceEpoch}.cmd',
+    ),
+  );
+  final command = [executable, ...arguments]
+      .map((arg) => '"${arg.replaceAll('"', '""')}"')
+      .join(' ');
+  script.writeAsStringSync('@$command < NUL\r\n');
+  try {
+    final process = await Process.start(
+      'cmd.exe',
+      ['/d', '/s', '/c', script.path],
+      workingDirectory: workingDirectory,
+    );
+    unawaited(
+      process.exitCode.whenComplete(() {
+        if (script.existsSync()) {
+          script.deleteSync();
+        }
+      }),
+    );
+    return process;
+  } catch (_) {
+    if (script.existsSync()) {
+      script.deleteSync();
+    }
+    rethrow;
+  }
 }

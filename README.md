@@ -683,8 +683,10 @@ outside any `ripple.yaml` ancestry fails with a config-not-found error.
 ### `ripple exec`
 
 Run an ad-hoc command **once per matching package**, with cwd set to each
-package directory. Pass the executable and its arguments after `--`. Default
-concurrency is **1** (sequential by relative path). Use `--concurrency <n>` to
+package directory. Pass the executable and its arguments after `--`. Sequential
+`exec` and `run` forward stdin to the child only when stdin is a terminal;
+otherwise the child's stdin is closed. Default concurrency is **1** (sequential
+by relative path). Use `--concurrency <n>` to
 run up to `n` packages at once (`n` must be at least 1). Default order is
 **`path`** (relative-path sort). Use `--order layers` so workspace dependencies
 finish before dependents; packages in the same layer may still overlap up to
