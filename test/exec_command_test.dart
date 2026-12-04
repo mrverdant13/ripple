@@ -192,7 +192,7 @@ environment:
       expect(stdoutLines(result), ['core', 'ui']);
     });
 
-    test('forwards stdin to the package command', () async {
+    test('closes child stdin when parent stdin is a pipe', () async {
       final process = await Process.start(
         Platform.resolvedExecutable,
         [
@@ -216,7 +216,7 @@ environment:
       final exitCode = await process.exitCode;
 
       expect(exitCode, 0, reason: stderrText);
-      expect(stdoutText, 'from-stdin');
+      expect(stdoutText, '');
     });
 
     test('end banner reports non-zero package exit codes', () async {

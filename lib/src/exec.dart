@@ -772,10 +772,16 @@ Future<int> runPackagesInOrder({
 /// When [inheritStdio] is `true` (default), the child's stdin/stdout/stderr
 /// are connected to this process: stdout/stderr are forwarded (and tracked for
 /// [terminalLineState]), and parent stdin is forwarded to the child when
-/// [forwardStdin] is `true` (default). Result stdout/stderr strings are empty.
-/// Forwarding (instead of OS inherit) lets Ripple keep package banners on their
-/// own line after mid-line child output. When `false`, output is captured and
-/// returned on the result (useful for unit tests of the helper itself).
+/// [forwardStdin] is `true` (default) and stdin is a terminal. Result
+/// stdout/stderr strings are empty. Forwarding (instead of OS inherit) lets
+/// Ripple keep package banners on their own line after mid-line child output.
+/// When `false`, output is captured and returned on the result (useful for
+/// unit tests of the helper itself).
+///
+/// A non-terminal stdin (`/dev/null`, a pipe, or an already closed fd) is not
+/// listened to. The child's stdin is closed instead, so it sees EOF. Listening
+/// through to EOF makes dart:io close fd 0, and on macOS Dart 3.14 a later
+/// child can exit without [Process.exitCode] completing.
 ///
 /// Set [forwardStdin] to `false` for concurrent package runs so a single parent
 /// stdin stream is not fan-out to multiple children.
@@ -812,10 +818,12 @@ Future<ProcessRunResult> runProcess(
     final stderrDone = _forwardAndTrack(process.stderr, stderr);
     // Parent stdin is a single-subscription stream; share it across sequential
     // child runs (multi-step scripts / multi-package exec). Concurrent package
-    // runs skip stdin forwarding ([forwardStdin] false).
+    // runs skip stdin forwarding ([forwardStdin] false). Non-terminals skip
+    // it too: reading them to EOF closes fd 0.
+    final shareParentStdin = forwardStdin && _parentStdinIsTerminal();
     final stdinSub =
-        forwardStdin ? _forwardStdin(_sharedStdin(), process.stdin) : null;
-    if (!forwardStdin) {
+        shareParentStdin ? _forwardStdin(_sharedStdin(), process.stdin) : null;
+    if (!shareParentStdin) {
       await process.stdin.close().catchError((_) {});
     }
     try {
@@ -829,7 +837,7 @@ Future<ProcessRunResult> runProcess(
       );
     } finally {
       await stdinSub?.cancel();
-      if (forwardStdin) {
+      if (shareParentStdin) {
         await process.stdin.close().catchError((_) {});
       }
     }
@@ -861,6 +869,20 @@ Future<void> _forwardAndTrack(Stream<List<int>> stream, IOSink sink) {
     cancelOnError: true,
   );
   return done.future;
+}
+
+/// Whether parent [stdin] is a real terminal.
+///
+/// [stdin.hasTerminal] is true for `/dev/null` on macOS. [stdin.echoMode]
+/// calls `tcgetattr` and throws [StdinException] for `/dev/null`, a pipe, and
+/// an already closed stdin.
+bool _parentStdinIsTerminal() {
+  try {
+    stdin.echoMode;
+    return true;
+  } on StdinException {
+    return false;
+  }
 }
 
 StreamController<List<int>>? _stdinFanout;

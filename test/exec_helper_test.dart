@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -624,6 +625,12 @@ void main() {
       'helpers',
       'probe.dart',
     );
+    final stdinEofHelper = p.join(
+      Directory.current.path,
+      'test',
+      'helpers',
+      'stdin_eof_children.dart',
+    );
 
     List<String> probe(List<String> args) => [
           Platform.resolvedExecutable,
@@ -688,6 +695,33 @@ void main() {
 
       expect(result.exitCode, 7);
     });
+
+    test(
+      'second sequential child exits when stdin is the null device',
+      () async {
+        // macOS Dart 3.14 can drop a later child's exit after stdin is read
+        // to EOF. The lost exit shows up when that child listens to stdin and
+        // runs its own subprocess. The helper's stdin is already /dev/null
+        // (NUL on Windows).
+        final process = await startWithNullStdin(
+          executable: Platform.resolvedExecutable,
+          arguments: [stdinEofHelper],
+          workingDirectory: Directory.current.path,
+        );
+        addTearDown(() {
+          process.kill();
+        });
+
+        final stdoutText = utf8.decodeStream(process.stdout);
+        final stderrText = utf8.decodeStream(process.stderr);
+        final exitCode = await process.exitCode.timeout(
+          const Duration(seconds: 20),
+        );
+
+        expect(exitCode, 0, reason: await stderrText);
+        expect(await stdoutText, 'first 0\nsecond 0\n');
+      },
+    );
   });
 
   group('resolveConcurrency', () {
@@ -920,4 +954,36 @@ void main() {
       expect(started, ['a']);
     });
   });
+}
+
+/// Starts [executable] with stdin attached to the null device.
+///
+/// POSIX uses `/dev/null`. Windows uses `NUL`. The child must see that device
+/// as its own stdin, which a pipe closed after [Process.start] is not.
+Future<Process> startWithNullStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) {
+  if (Platform.isWindows) {
+    final command = [executable, ...arguments]
+        .map((arg) => '"${arg.replaceAll('"', r'\"')}"')
+        .join(' ');
+    return Process.start(
+      'cmd',
+      ['/c', '$command < NUL'],
+      workingDirectory: workingDirectory,
+    );
+  }
+  return Process.start(
+    '/bin/sh',
+    [
+      '-c',
+      'exec "\$@" < /dev/null',
+      'sh',
+      executable,
+      ...arguments,
+    ],
+    workingDirectory: workingDirectory,
+  );
 }

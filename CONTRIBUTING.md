@@ -197,6 +197,9 @@ Prioritize coverage for:
 - Multi-step `run:` / `exec:` lists (sequential fail-fast; all steps per package)
 - Rejection of unquoted `&&` in string commands
 - Fail-fast on ad-hoc `exec` and `exec:` scripts
+- Sequential stdin forwarding only when stdin is a terminal (`exec`, `exec:`,
+  and `run:`). A pipe, `/dev/null`, or a closed stdin is not read; the child
+  stdin is closed. A nested child started that way still exits on macOS.
 - Package-scope begin/end stderr banners for `exec` / `exec:` (once per
   package as `name @ path`, with exit code on end; color only on TTY)
 - Root-scope begin/end stderr banners for `run:` scripts (`(root)`, with exit
