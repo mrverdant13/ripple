@@ -632,6 +632,12 @@ void main() {
       'helpers',
       'stdin_eof_children.dart',
     );
+    final terminalStdinHelper = p.join(
+      Directory.current.path,
+      'test',
+      'helpers',
+      'terminal_stdin_forward.dart',
+    );
 
     List<String> probe(List<String> args) => [
           Platform.resolvedExecutable,
@@ -722,6 +728,53 @@ void main() {
         expect(exitCode, 0, reason: await stderrText);
         expect(await stdoutText, 'first 0\nsecond 0\n');
       },
+    );
+
+    test(
+      'forwards terminal stdin to the child',
+      () async {
+        final temp =
+            Directory.systemTemp.createTempSync('ripple_terminal_stdin_');
+        addTearDown(() {
+          if (temp.existsSync()) {
+            temp.deleteSync(recursive: true);
+          }
+        });
+        final captured = File(p.join(temp.path, 'line.txt'));
+        final process = await startWithTerminalStdin(
+          executable: Platform.resolvedExecutable,
+          arguments: [terminalStdinHelper, captured.path],
+          workingDirectory: Directory.current.path,
+        );
+        addTearDown(() {
+          process.kill();
+        });
+
+        final stdoutText = utf8.decodeStream(process.stdout);
+        final stderrText = utf8.decodeStream(process.stderr);
+        // Closing stdin now makes script drop the line and the child reads
+        // EOF. Leave the pipe open until the grandchild records the line.
+        process.stdin.writeln('from-stdin');
+        await process.stdin.flush();
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (!captured.existsSync() && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await process.stdin.close();
+        final exitCode = await process.exitCode.timeout(
+          const Duration(seconds: 20),
+        );
+
+        expect(
+          exitCode,
+          0,
+          reason: '${await stderrText}\n${await stdoutText}',
+        );
+        expect(captured.readAsStringSync(), 'got:from-stdin');
+      },
+      skip: Platform.isWindows
+          ? 'script(1) allocates the terminal on macOS and Linux'
+          : false,
     );
   });
 
@@ -985,6 +1038,33 @@ Future<Process> startWithNullStdin({
     workingDirectory: workingDirectory,
   );
 }
+
+/// Starts [executable] with stdin attached to a pseudo-terminal.
+///
+/// `script` copies its own stdin onto that terminal. macOS takes the command
+/// as trailing arguments. Linux `script -c` takes one shell command.
+Future<Process> startWithTerminalStdin({
+  required String executable,
+  required List<String> arguments,
+  required String workingDirectory,
+}) {
+  final command = [executable, ...arguments];
+  if (Platform.isMacOS) {
+    return Process.start(
+      'script',
+      ['-q', '-F', '/dev/null', ...command],
+      workingDirectory: workingDirectory,
+    );
+  }
+  final shellCommand = command.map(_posixShellQuote).join(' ');
+  return Process.start(
+    'script',
+    ['-q', '-e', '-f', '-c', shellCommand, '/dev/null'],
+    workingDirectory: workingDirectory,
+  );
+}
+
+String _posixShellQuote(String arg) => "'${arg.replaceAll("'", r"'\''")}'";
 
 /// Runs the helper from a `.cmd` file so `< NUL` is parsed by cmd.
 ///
